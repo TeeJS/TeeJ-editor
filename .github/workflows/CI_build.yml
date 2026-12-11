@@ -2,7 +2,7 @@ name: CI_build
 
 # TeeJ-editor CI: every push / PR must (1) still contain no network or updater
 # code paths, and (2) build x64 Release under /W4 warnings-as-errors.
-# This is the gate for upstream-merge PRs opened by upstream-watch.yml.
+# This is the gate for upstream-merge PRs.
 
 on:
   push:
