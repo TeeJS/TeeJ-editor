@@ -21,6 +21,9 @@
 
 #include <commctrl.h>
 #include <excpt.h>
+#include <filesystem>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 
 #include <algorithm>
@@ -39,18 +42,17 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <array>
 
 #include "Buffer.h"
 #include "CustomFileDialog.h"
 #include "FileInterface.h"
 #include "NppConstants.h"
 #include "NppDarkMode.h"
+#include "Parameters.h"
 #include "Utf8.h"
 #include "dpiManagerV2.h"
-
-#include <shlobj.h>
-#include <shellapi.h>
-#include <filesystem>
+#include "sha-256.h"
 
 using namespace std;
 
@@ -172,6 +174,16 @@ void writeFileContent(const wchar_t *file2write, const char *content2write)
 
 	if (file.isOpened())
 		file.writeStr(content2write);
+}
+
+DWORD writeFileContentEx(const wchar_t* file2write, const char* content2write, size_t length)
+{
+	Win32_IO_File file(file2write);
+
+	if (file.isOpened())
+		file.writeStr(content2write, length);
+
+	return file.getLastErrorCode();
 }
 
 
@@ -636,43 +648,6 @@ wstring convertFileName(T beg, T end)
 	return strTmp;
 }
 
-
-wstring intToString(int val)
-{
-	std::vector<wchar_t> vt;
-	bool isNegative = val < 0;
-	// can't use abs here because std::numeric_limits<int>::min() has no positive representation
-	//val = std::abs(val);
-
-	vt.push_back('0' + static_cast<wchar_t>(std::abs(val % 10)));
-	val /= 10;
-	while (val != 0)
-	{
-		vt.push_back('0' + static_cast<wchar_t>(std::abs(val % 10)));
-		val /= 10;
-	}
-
-	if (isNegative)
-		vt.push_back('-');
-
-	return wstring(vt.rbegin(), vt.rend());
-}
-
-wstring uintToString(unsigned int val)
-{
-	std::vector<wchar_t> vt;
-
-	vt.push_back('0' + static_cast<wchar_t>(val % 10));
-	val /= 10;
-	while (val != 0)
-	{
-		vt.push_back('0' + static_cast<wchar_t>(val % 10));
-		val /= 10;
-	}
-
-	return wstring(vt.rbegin(), vt.rend());
-}
-
 // Build Recent File menu entries from given
 wstring BuildMenuFileName(int filenameLen, unsigned int pos, const wstring &filename, bool ordinalNumber)
 {
@@ -692,9 +667,9 @@ wstring BuildMenuFileName(int filenameLen, unsigned int pos, const wstring &file
 		else
 		{
 			div_t splitDigits = div(pos + 1, 10);
-			strTemp.append(uintToString(splitDigits.quot));
+			strTemp.append(std::to_wstring(splitDigits.quot));
 			strTemp.push_back('&');
-			strTemp.append(uintToString(splitDigits.rem));
+			strTemp.append(std::to_wstring(splitDigits.rem));
 		}
 		strTemp.append(L": ");
 	}
@@ -1702,8 +1677,14 @@ wstring getDateTimeStrFrom(const wstring& dateTimeFormat, const SYSTEMTIME& st)
 // Don't forget to use DeleteObject(createdFont) before leaving the program
 HFONT createFont(const wchar_t* fontName, int fontSize, bool isBold, HWND hDestParent)
 {
+	auto dlgFontSize = static_cast<WORD>(fontSize);
+	if (dlgFontSize == 0)
+	{
+		dlgFontSize = NppParameters::getInstance().getDlgFontSize();
+	}
+
 	LOGFONT logFont{};
-	const int fontSizeScaled = DPIManagerV2::scaleFontForFactor(fontSize);
+	const int fontSizeScaled = DPIManagerV2::scaleFontForFactor(dlgFontSize);
 	logFont.lfHeight = DPIManagerV2::scaleFont(fontSizeScaled, hDestParent);
 	if (isBold)
 		logFont.lfWeight = FW_BOLD;
@@ -1883,31 +1864,59 @@ bool isUnsupportedFileName(const wchar_t* szFileName)
 
 bool isUncPath(const std::wstring& path)
 {
-	// Extended-length UNC: \\?\UNC\server\share\...  or  //?/UNC/server/share/...
+	// Extended-length UNC: \\?\UNC\server\share\... or //?/UNC/server/share/...
 	if (isWin32NamespacePrefixedFileName(path))
 	{
 		std::wstring rest = path.substr(4); // strip \\?\ or //?/
-		return (rest.starts_with(L"UNC\\") || rest.starts_with(L"UNC/"));
+		return (_wcsnicmp(rest.c_str(), L"UNC\\", 4) == 0) || (_wcsnicmp(rest.c_str(), L"UNC/", 4) == 0);
 	}
 
-	// Plain UNC: \\server\share\...  or  //server/share/...
-	return (path.starts_with(L"\\\\") || path.starts_with(L"//"));
+	// Plain UNC: GetFullPathNameW (and CreateFileW/FindFirstFileW's internal normalization)
+	// treats ANY pair of leading path separators - \\, //, \/, or /\ - as the start of a UNC path, not just matching pairs.
+	// Match that behavior exactly rather than re-deriving it.
+	auto isPathSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+	return path.size() >= 2 && isPathSep(path[0]) && isPathSep(path[1]);
 }
 
 bool isUncFileUrl(const std::wstring& url)
 {
 	// file://server/share/... -> leaks NTLM. file:///C:/... or file://localhost/... does not.
-	if (!url.starts_with(L"file://"))
+	// Scheme match must be case-insensitive
+	if (url.size() < 7 || _wcsnicmp(url.c_str(), L"file://", 7) != 0)
 		return false;
 
 	size_t hostStart = 7; // after "file://"
-	size_t hostEnd = url.find(L'/', hostStart); // file:///C:/dossier/fichier.txt -> hostEnd = 7
-	                                            // file://localhost/C:/dossier/fichier.txt -> hostEnd = 16
-	                                            // file://./C:/dossier/fichier.txt -> hostEnd = 8
 
+	// Use the first separator of EITHER kind: ShellExecuteW/URL resolution accept
+	// backslashes here too (e.g. file://server\share\file.txt)
+	size_t hostEnd = url.find_first_of(L"/\\", hostStart);
 	std::wstring host = (hostEnd == std::wstring::npos) ? url.substr(hostStart) : url.substr(hostStart, hostEnd - hostStart);
+ 
+	if (host.empty())
+	{
+		// it could be file:////host/sample.txt or file:///C:/sample.txt, which are both valid UNC paths.
+		if (url.length() <= MAX_PATH)
+		{
+			wchar_t path[MAX_PATH]{};
+			DWORD pathLen = MAX_PATH;
+			return SUCCEEDED(::PathCreateFromUrlW(url.c_str(), path, &pathLen, 0)) && isUncPath(path);
+		}
+		else // very long path
+		{
+			if (_wcsnicmp(url.c_str(), L"file:////", 9) != 0) // not a UNC path, just a very long local file path
+			{
+				return false;
+			}
+			else
+			{
+				hostStart = 9; // after "file:////"
+				size_t hostEnd = url.find_first_of(L"/\\", hostStart);
+				host = (hostEnd == std::wstring::npos) ? url.substr(hostStart) : url.substr(hostStart, hostEnd - hostStart);
+			}
+		}
+	}
 
-	if (host.empty() || host == L".")
+	if (host == L".")
 		return false;
 
 	if (_wcsicmp(host.c_str(), L"localhost") == 0)
@@ -2619,4 +2628,24 @@ bool needsElevation4Access(const std::wstring& path2check, bool bWriteAccess)
 
 	// an elevation will not help us here (HW R/O, file-in-use locks, complex restrictive ACLs, etc.)
 	return false;
+}
+
+bool nppCopyDataDigest(ULONG_PTR dwData, const void* data, DWORD cb, NppDigest& out)
+{
+	if (cb != 0 && data == nullptr)
+		return false;
+
+	// calc_sha_256 hashes one contiguous buffer, so build "tag | length | data" first
+	const uint64_t tag = dwData;
+	const uint32_t len = cb;
+
+	std::vector<uint8_t> buf(sizeof(tag) + sizeof(len) + cb);
+	memcpy(buf.data(), &tag, sizeof(tag));
+	memcpy(buf.data() + sizeof(tag), &len, sizeof(len));
+	if (cb != 0)
+		memcpy(buf.data() + sizeof(tag) + sizeof(len), data, cb);
+
+	calc_sha_256(out.data(), buf.data(), buf.size());
+
+	return true;
 }
